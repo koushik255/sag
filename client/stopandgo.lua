@@ -317,6 +317,10 @@ end
 
 mp.add_key_binding(opts.key, "stopandgo-browser", toggle_browser)
 
+-- Keep accidental keyboard fast-forwarding from skipping through movies.
+-- Timeline clicks still seek normally because this only overrides the key.
+mp.add_forced_key_binding("RIGHT", "stopandgo-disable-right-seek", function() end)
+
 if opts.open_on_start then
     mp.add_timeout(0, toggle_browser)
 end

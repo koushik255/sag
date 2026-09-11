@@ -131,6 +131,8 @@ If the server was started with a token, put the same value in `token`. Start mpv
 
 During playback, press `5` to queue an exact 15-second MP4 clip on the server, or `s` to capture the current mpv frame with subtitles and upload it as a PNG. The server stores them in the `clips` and `screenshots` folders below `STOPANDGO_EXPORT_ROOT`. Configure the keys, server URL, token, or duration in `~/.config/mpv/script-opts/clip-last.conf`.
 
+The right-arrow key is disabled during playback to avoid accidentally fast-forwarding through a movie. You can still seek by clicking the timeline.
+
 To open directly into the library without first choosing a video, double-click `macos/open-library.command`. It launches a fresh mpv window in idle mode and opens the picker automatically; an alias to that file can be placed in the Dock.
 
 The macOS installer also creates `~/Applications/MPV Library.app`. It appears separately from the original mpv in Spotlight and Raycast and launches directly into the remote library.
