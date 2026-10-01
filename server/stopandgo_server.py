@@ -223,7 +223,12 @@ class ExportJobs:
         self._lock = threading.Lock()
 
     def submit_clip(
-        self, path: Path, end: float, duration: float
+        self,
+        path: Path,
+        end: float,
+        duration: float,
+        audio_stream: int | None = 0,
+        optional_audio: bool = True,
     ) -> dict[str, object]:
         job_id = secrets.token_hex(8)
         title, _ = movie_title(path)
@@ -237,7 +242,16 @@ class ExportJobs:
         }
         with self._lock:
             self._jobs[job_id] = job
-        self._executor.submit(self._create_clip, job_id, path, output, end, duration)
+        self._executor.submit(
+            self._create_clip,
+            job_id,
+            path,
+            output,
+            end,
+            duration,
+            audio_stream,
+            optional_audio,
+        )
         return dict(job)
 
     def get(self, job_id: str) -> dict[str, object] | None:
@@ -256,6 +270,8 @@ class ExportJobs:
         output: Path,
         end: float,
         duration: float,
+        audio_stream: int | None,
+        optional_audio: bool,
     ) -> None:
         self._update(job_id, status="running")
         start = max(0.0, end - duration)
@@ -278,6 +294,11 @@ class ExportJobs:
                     "zscale=p=bt709,tonemap=hable:desat=0,"
                     "zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
                 )
+            audio_map = (
+                ["-map", f"0:a:{audio_stream}{'?' if optional_audio else ''}"]
+                if audio_stream is not None
+                else []
+            )
             completed = subprocess.run(
                 [
                     self.ffmpeg,
@@ -293,8 +314,7 @@ class ExportJobs:
                     f"{actual_duration:.3f}",
                     "-map",
                     "0:v:0",
-                    "-map",
-                    "0:a:0?",
+                    *audio_map,
                     "-sn",
                     "-dn",
                     "-vf",
@@ -844,6 +864,11 @@ class MediaHandler(BaseHTTPRequestHandler):
             relative = request["path"]
             end = float(request["end"])
             duration = float(request.get("duration", 15))
+            audio_stream = request.get("audio_stream", 0)
+            if audio_stream is not None and (
+                type(audio_stream) is not int or not 0 <= audio_stream <= 127
+            ):
+                raise ValueError
             if not isinstance(relative, str) or not (1 <= duration <= 60) or end < 0:
                 raise ValueError
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
@@ -857,7 +882,13 @@ class MediaHandler(BaseHTTPRequestHandler):
                 {"error": "media file not found"}, status=HTTPStatus.NOT_FOUND
             )
             return
-        job = self.settings.jobs.submit_clip(path, end=end, duration=duration)
+        job = self.settings.jobs.submit_clip(
+            path,
+            end=end,
+            duration=duration,
+            audio_stream=audio_stream,
+            optional_audio="audio_stream" not in request,
+        )
         self._send_json(job, status=HTTPStatus.ACCEPTED)
 
     def _save_screenshot(self, query: str) -> None:

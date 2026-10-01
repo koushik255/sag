@@ -2,11 +2,16 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
 import sys
 import threading
+import time
 import unittest
+from array import array
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import Mock
 from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -14,6 +19,7 @@ from urllib.request import Request, urlopen
 sys.path.insert(0, str(Path(__file__).parents[1] / "server"))
 
 from stopandgo_server import (  # noqa: E402
+    ExportJobs,
     MediaHandler,
     Settings,
     ThreadingHTTPServer,
@@ -132,12 +138,15 @@ class ServerTests(unittest.TestCase):
             def get(self, _source: Path) -> Path:
                 return thumbnail
 
+        self.jobs = Mock()
+        self.jobs.submit_clip.return_value = {"id": "test-job", "status": "queued"}
         settings = Settings(
             root=self.root,
             token="test-token",
             public_base_url=None,
             extensions=frozenset({".mkv"}),
             export_root=self.exports,
+            jobs=self.jobs,
             thumbnailer=StaticThumbnailer(),
         )
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(settings))
@@ -250,6 +259,40 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(output.parent, self.exports / "screenshots")
         self.assertEqual(output.read_bytes(), png)
 
+    def test_clip_request_selects_audio_stream_and_rejects_invalid_indices(self) -> None:
+        for request_audio, expected_audio, optional in (
+            ({"audio_stream": 1}, 1, False),
+            ({"audio_stream": None}, None, False),
+            ({}, 0, True),
+        ):
+            with self.subTest(audio=request_audio):
+                request = Request(
+                    f"{self.base_url}/api/export/clip",
+                    data=json.dumps({"path": "Movie.mkv", "end": 2, **request_audio}).encode(),
+                    method="POST",
+                    headers={"Authorization": "Bearer test-token"},
+                )
+                with urlopen(request) as response:
+                    self.assertEqual(response.status, 202)
+                self.jobs.submit_clip.assert_called_with(
+                    self.root / "Movie.mkv", end=2, duration=15,
+                    audio_stream=expected_audio, optional_audio=optional,
+                )
+
+        for invalid in (-1, 128, 1.5, "1", True):
+            with self.subTest(invalid=invalid):
+                request = Request(
+                    f"{self.base_url}/api/export/clip",
+                    data=json.dumps({"path": "Movie.mkv", "end": 2,
+                                     "audio_stream": invalid}).encode(),
+                    method="POST",
+                    headers={"Authorization": "Bearer test-token"},
+                )
+                with self.assertRaises(HTTPError) as raised:
+                    urlopen(request)
+                self.assertEqual(raised.exception.code, 400)
+                raised.exception.close()
+
     def test_catalogs_and_serves_screenshots(self) -> None:
         request = Request(
             f"{self.base_url}/api/screenshots",
@@ -267,6 +310,55 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(response.headers["Content-Type"], "image/png")
             self.assertEqual(response.read(), b"\x89PNG\r\n\x1a\n" + b"saved-image")
 
+
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"),
+                     "FFmpeg and FFprobe are needed for export integration")
+class ClipExportTests(unittest.TestCase):
+    def test_selected_audio_and_video_only_exports(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "two-audio.mkv"
+            exports = root / "exports"
+            (exports / "clips").mkdir(parents=True)
+            subprocess.run([
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "color=c=black:s=64x64:r=5:d=2",
+                "-f", "lavfi", "-i", "anullsrc=channel_layout=mono:sample_rate=8000",
+                "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=8000:duration=2",
+                "-map", "0:v", "-map", "1:a", "-map", "2:a",
+                "-t", "2", "-c:v", "mpeg4", "-c:a", "aac", str(source),
+            ], check=True, capture_output=True)
+            jobs = ExportJobs("ffmpeg", exports, None)
+            try:
+                selected = jobs.submit_clip(
+                    source, end=2, duration=1, audio_stream=1, optional_audio=False
+                )
+                muted = jobs.submit_clip(
+                    source, end=2, duration=1, audio_stream=None, optional_audio=False
+                )
+                for job in (selected, muted):
+                    deadline = time.monotonic() + 20
+                    while jobs.get(job["id"])["status"] not in {"complete", "failed"}:
+                        self.assertLess(time.monotonic(), deadline, "clip export timed out")
+                        time.sleep(0.05)
+                    self.assertEqual(jobs.get(job["id"])["status"], "complete",
+                                     jobs.get(job["id"]))
+                selected_path = jobs.get(selected["id"])["server_path"]
+                samples = subprocess.run([
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-i", selected_path,
+                    "-map", "0:a:0", "-f", "s16le", "-ac", "1", "-ar", "8000", "-",
+                ], check=True, capture_output=True).stdout
+                decoded = array("h")
+                decoded.frombytes(samples)
+                self.assertGreater(max(abs(sample) for sample in decoded), 100)
+                muted_path = jobs.get(muted["id"])["server_path"]
+                tracks = json.loads(subprocess.run([
+                    "ffprobe", "-v", "error", "-show_entries", "stream=codec_type",
+                    "-of", "json", muted_path,
+                ], check=True, capture_output=True, text=True).stdout)["streams"]
+                self.assertEqual([track["codec_type"] for track in tracks], ["video"])
+            finally:
+                jobs._executor.shutdown(wait=True)
 
 if __name__ == "__main__":
     unittest.main()
