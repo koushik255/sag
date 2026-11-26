@@ -8,6 +8,7 @@ import concurrent.futures
 import hashlib
 import hmac
 import json
+import math
 import mimetypes
 import os
 import re
@@ -15,6 +16,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -46,6 +48,11 @@ DEFAULT_EXTENSIONS = {
 }
 RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 COPY_CHUNK_SIZE = 1024 * 1024
+BITMAP_SUBTITLE_CODECS = frozenset(
+    {"hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub", "dvb_teletext"}
+)
+SUBTITLE_TEXT_FORMATS = frozenset({"srt", "ass", "ssa", "vtt"})
+SUBTITLED_SCREENSHOT_SUFFIX = " (subtitles).png"
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 PROJECT_ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
 WEB_ROOT = Path(__file__).resolve().parent / "web"
@@ -167,7 +174,7 @@ class MediaProbe:
                     "-v",
                     "error",
                     "-show_entries",
-                    "stream=codec_type,codec_name,width,height,color_transfer:format=duration",
+                    "stream=index,codec_type,codec_name,width,height,color_transfer:format=duration",
                     "-of",
                     "json",
                     str(path),
@@ -203,6 +210,16 @@ class MediaProbe:
             "video_codec": str(video.get("codec_name") or "").upper(),
             "audio_codec": str((audio or {}).get("codec_name") or "").upper(),
             "color_transfer": str(video.get("color_transfer") or "").lower(),
+            "subtitles": [
+                {
+                    "index": int(stream.get("index", -1)),
+                    "codec": str(stream.get("codec_name") or "").lower(),
+                    "width": int(stream.get("width") or 0),
+                    "height": int(stream.get("height") or 0),
+                }
+                for stream in streams
+                if stream.get("codec_type") == "subtitle"
+            ],
         }
 
 
@@ -223,7 +240,13 @@ class ExportJobs:
         self._lock = threading.Lock()
 
     def submit_clip(
-        self, path: Path, end: float, duration: float
+        self,
+        path: Path,
+        end: float,
+        duration: float,
+        audio_stream: int | None = 0,
+        optional_audio: bool = True,
+        subtitle: SubtitleRequest | None = None,
     ) -> dict[str, object]:
         job_id = secrets.token_hex(8)
         title, _ = movie_title(path)
@@ -237,7 +260,17 @@ class ExportJobs:
         }
         with self._lock:
             self._jobs[job_id] = job
-        self._executor.submit(self._create_clip, job_id, path, output, end, duration)
+        self._executor.submit(
+            self._create_clip,
+            job_id,
+            path,
+            output,
+            end,
+            duration,
+            audio_stream,
+            optional_audio,
+            subtitle,
+        )
         return dict(job)
 
     def get(self, job_id: str) -> dict[str, object] | None:
@@ -256,12 +289,16 @@ class ExportJobs:
         output: Path,
         end: float,
         duration: float,
+        audio_stream: int | None,
+        optional_audio: bool,
+        subtitle: SubtitleRequest | None = None,
     ) -> None:
         self._update(job_id, status="running")
         start = max(0.0, end - duration)
         actual_duration = max(0.1, end - start)
         video_filter = "format=yuv420p"
         temporary = output.with_name(f".{output.name}.{job_id}.partial")
+        work_dir: Path | None = None
         try:
             stat = source.stat()
             metadata = (
@@ -278,6 +315,18 @@ class ExportJobs:
                     "zscale=p=bt709,tonemap=hable:desat=0,"
                     "zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
                 )
+            video_args = ["-map", "0:v:0", "-vf", video_filter]
+            extra_inputs: list[str] = []
+            if subtitle is not None:
+                work_dir = Path(tempfile.mkdtemp(prefix="stopandgo-subs-"))
+                extra_inputs, video_args = subtitle_video_args(
+                    subtitle, source, metadata, video_filter, start, work_dir
+                )
+            audio_map = (
+                ["-map", f"0:a:{audio_stream}{'?' if optional_audio else ''}"]
+                if audio_stream is not None
+                else []
+            )
             completed = subprocess.run(
                 [
                     self.ffmpeg,
@@ -289,16 +338,13 @@ class ExportJobs:
                     f"{start:.3f}",
                     "-i",
                     str(source),
+                    *extra_inputs,
                     "-t",
                     f"{actual_duration:.3f}",
-                    "-map",
-                    "0:v:0",
-                    "-map",
-                    "0:a:0?",
+                    *video_args,
+                    *audio_map,
                     "-sn",
                     "-dn",
-                    "-vf",
-                    video_filter,
                     "-c:v",
                     "libx264",
                     "-preset",
@@ -331,12 +377,137 @@ class ExportJobs:
             temporary.unlink(missing_ok=True)
             self._update(job_id, status="failed", error=str(error)[:300])
             return
+        finally:
+            if work_dir is not None:
+                shutil.rmtree(work_dir, ignore_errors=True)
         self._update(
             job_id,
             status="complete",
             server_path=str(output),
             size=output.stat().st_size,
         )
+
+
+@dataclass(frozen=True)
+class SubtitleRequest:
+    """The subtitle track the viewer had on screen when requesting a clip."""
+
+    stream_index: int | None = None  # absolute stream index in the source file
+    text: str | None = None  # contents of an external subtitle file
+    text_format: str = "srt"
+    delay: float = 0.0  # mpv sub-delay in seconds
+
+
+def subtitle_video_args(
+    subtitle: SubtitleRequest,
+    source: Path,
+    metadata: dict[str, object] | None,
+    video_filter: str,
+    start: float,
+    work_dir: Path,
+) -> tuple[list[str], list[str]]:
+    """Return extra ffmpeg inputs and the mapping/filter arguments that burn
+    the chosen subtitles in.
+
+    Text subtitles are rendered by libass, which reads its own copy of the file
+    at absolute timestamps, so frames are temporarily shifted back to movie
+    time (minus mpv's subtitle delay) while rendering. Bitmap subtitles such as
+    PGS are overlaid from the same seeked input and therefore stay aligned.
+    Files are referenced through fixed names in a private work directory so no
+    filtergraph escaping of user paths is needed.
+    """
+
+    if subtitle.text is not None:
+        subtitle_file = work_dir / f"subtitles.{subtitle.text_format}"
+        subtitle_file.write_text(subtitle.text, encoding="utf-8")
+        relative_index = None
+    else:
+        tracks = (metadata or {}).get("subtitles") or []
+        if not isinstance(tracks, list):
+            tracks = []
+        position = next(
+            (
+                number
+                for number, track in enumerate(tracks)
+                if track.get("index") == subtitle.stream_index
+            ),
+            None,
+        )
+        if position is None:
+            raise RuntimeError("selected subtitle track was not found in the file")
+        track = tracks[position]
+        if track.get("codec") in BITMAP_SUBTITLE_CODECS:
+            width = int((metadata or {}).get("width") or 0)
+            height = int((metadata or {}).get("height") or 0)
+            scale = ""
+            if (
+                width
+                and height
+                and track.get("width")
+                and (track.get("width"), track.get("height")) != (width, height)
+            ):
+                scale = f"scale={width}:{height}"
+            # With a subtitle delay, read the subtitles from a second copy of
+            # the input seeked to (start - delay) so they shift like in mpv.
+            extra_input: list[str] = []
+            subtitle_source = f"0:s:{position}"
+            if subtitle.delay:
+                seek = max(0.0, start - subtitle.delay)
+                lead = max(0.0, subtitle.delay - start)
+                extra_input = ["-ss", f"{seek:.3f}"]
+                if lead:
+                    extra_input += ["-itsoffset", f"{lead:.3f}"]
+                extra_input += ["-i", str(source)]
+                subtitle_source = f"1:s:{position}"
+            graph = (
+                f"[0:v:0]{video_filter}[base];"
+                f"[{subtitle_source}]{scale or 'null'}[subs];"
+                "[base][subs]overlay=eof_action=pass:format=auto,"
+                "format=yuv420p[video]"
+            )
+            return extra_input, ["-filter_complex", graph, "-map", "[video]"]
+        subtitle_file = work_dir / f"source{source.suffix.lower() or '.mkv'}"
+        subtitle_file.symlink_to(source.resolve())
+        relative_index = position
+
+    offset = start - subtitle.delay
+    subtitle_filter = f"subtitles=filename={subtitle_file}"
+    if relative_index is not None:
+        subtitle_filter += f":si={relative_index}"
+    graph = (
+        f"{video_filter},setpts=PTS-STARTPTS+{offset:.3f}/TB,"
+        f"{subtitle_filter},setpts=PTS-STARTPTS"
+    )
+    return [], ["-map", "0:v:0", "-vf", graph]
+
+
+def parse_subtitle_request(request: dict[str, object]) -> SubtitleRequest | None:
+    """Validate the optional subtitle fields of a clip request.
+
+    ``subtitle_stream`` is the absolute stream index of an embedded track (mpv's
+    ``ff-index``); ``subtitle_text`` with ``subtitle_format`` carries an external
+    subtitle file. ``subtitle_delay`` mirrors mpv's ``sub-delay``.
+    """
+
+    stream = request.get("subtitle_stream")
+    text = request.get("subtitle_text")
+    if stream is None and text is None:
+        return None
+    if stream is not None and text is not None:
+        raise ValueError("choose one subtitle source")
+    delay = request.get("subtitle_delay", 0)
+    if type(delay) not in (int, float) or not math.isfinite(delay) or abs(delay) > 3600:
+        raise ValueError("invalid subtitle delay")
+    if stream is not None:
+        if type(stream) is not int or not 0 <= stream <= 1023:
+            raise ValueError("invalid subtitle stream")
+        return SubtitleRequest(stream_index=stream, delay=float(delay))
+    text_format = str(request.get("subtitle_format", "srt")).lower()
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("invalid subtitle text")
+    if text_format not in SUBTITLE_TEXT_FORMATS:
+        raise ValueError("unsupported subtitle format")
+    return SubtitleRequest(text=text, text_format=text_format, delay=float(delay))
 
 
 class ThumbnailCache:
@@ -527,8 +698,9 @@ def screenshot_catalog(
         except OSError:
             continue
         relative = path.relative_to(root).as_posix()
+        subtitled = path.name.endswith(SUBTITLED_SCREENSHOT_SUFFIX)
         title = re.sub(
-            r" - \d{4}-\d{2}-\d{2} \d{2}\.\d{2}\.\d{2}-[0-9a-f]{4}$",
+            r" - \d{4}-\d{2}-\d{2} \d{2}\.\d{2}\.\d{2}-[0-9a-f]{4}( \(subtitles\))?$",
             "",
             path.stem,
         )
@@ -536,6 +708,7 @@ def screenshot_catalog(
             {
                 "name": path.name,
                 "title": title,
+                "subtitles": subtitled,
                 "year": None,
                 "path": relative,
                 "size": stat.st_size,
@@ -702,7 +875,7 @@ class MediaHandler(BaseHTTPRequestHandler):
                 {"error": "unauthorized"}, status=HTTPStatus.UNAUTHORIZED
             )
             return
-        if parsed.path == "/api/export/clip":
+        if parsed.path in {"/api/clips", "/api/export/clip"}:
             self._create_clip()
             return
         if parsed.path == "/api/export/screenshot":
@@ -776,6 +949,9 @@ class MediaHandler(BaseHTTPRequestHandler):
         if parsed.path.startswith("/api/export/jobs/"):
             self._send_job(parsed.path.removeprefix("/api/export/jobs/"), send_body)
             return
+        if parsed.path.startswith("/api/clips/jobs/"):
+            self._send_job(parsed.path.removeprefix("/api/clips/jobs/"), send_body)
+            return
         if parsed.path.startswith("/media/"):
             self._send_media(parsed.path.removeprefix("/media/"), send_body)
             return
@@ -836,17 +1012,29 @@ class MediaHandler(BaseHTTPRequestHandler):
                 status=HTTPStatus.SERVICE_UNAVAILABLE,
             )
             return
-        body = self._read_body(64 * 1024)
+        body = self._read_body(8 * 1024 * 1024)
         if body is None:
             return
         try:
             request = json.loads(body)
+            subtitle = parse_subtitle_request(request)
             relative = request["path"]
             end = float(request["end"])
             duration = float(request.get("duration", 15))
-            if not isinstance(relative, str) or not (1 <= duration <= 60) or end < 0:
+            audio_stream = request.get("audio_stream", 0)
+            if audio_stream is not None and (
+                type(audio_stream) is not int or not 0 <= audio_stream <= 127
+            ):
                 raise ValueError
-        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+            if (
+                not isinstance(relative, str)
+                or not math.isfinite(end)
+                or not math.isfinite(duration)
+                or not (1 <= duration <= 60)
+                or end < 0
+            ):
+                raise ValueError
+        except (AttributeError, KeyError, TypeError, ValueError, json.JSONDecodeError):
             self._send_json(
                 {"error": "invalid clip request"}, status=HTTPStatus.BAD_REQUEST
             )
@@ -857,8 +1045,20 @@ class MediaHandler(BaseHTTPRequestHandler):
                 {"error": "media file not found"}, status=HTTPStatus.NOT_FOUND
             )
             return
-        job = self.settings.jobs.submit_clip(path, end=end, duration=duration)
-        self._send_json(job, status=HTTPStatus.ACCEPTED)
+        job = self.settings.jobs.submit_clip(
+            path,
+            end=end,
+            duration=duration,
+            audio_stream=audio_stream,
+            optional_audio="audio_stream" not in request,
+            subtitle=subtitle,
+        )
+        response = self._clip_job_response(job)
+        self._send_json(
+            response,
+            status=HTTPStatus.ACCEPTED,
+            headers={"Location": str(response["status_url"])},
+        )
 
     def _save_screenshot(self, query: str) -> None:
         if not self.settings.export_root:
@@ -889,8 +1089,28 @@ class MediaHandler(BaseHTTPRequestHandler):
                 {"error": "invalid PNG"}, status=HTTPStatus.BAD_REQUEST
             )
             return
-        title, _ = movie_title(source)
-        filename = export_filename(title, "png")
+        pair = params.get("pair", [""])[0]
+        if pair:
+            # A second capture of the same frame (e.g. with subtitles) is saved
+            # beside the first one so the two sort and read as a pair.
+            screenshots = self.settings.export_root / "screenshots"
+            if (
+                "/" in pair
+                or "\\" in pair
+                or not pair.endswith(".png")
+                or pair.endswith(SUBTITLED_SCREENSHOT_SUFFIX)
+                or pair.startswith(".")
+                or not (screenshots / pair).is_file()
+            ):
+                self._send_json(
+                    {"error": "invalid screenshot pair"},
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+                return
+            filename = pair.removesuffix(".png") + SUBTITLED_SCREENSHOT_SUFFIX
+        else:
+            title, _ = movie_title(source)
+            filename = export_filename(title, "png")
         output = self.settings.export_root / "screenshots" / filename
         try:
             with output.open("xb") as destination:
@@ -920,19 +1140,41 @@ class MediaHandler(BaseHTTPRequestHandler):
                 send_body=send_body,
             )
             return
-        self._send_json(job, send_body=send_body)
+        self._send_json(self._clip_job_response(job), send_body=send_body)
+
+    def _clip_job_response(self, job: dict[str, object]) -> dict[str, object]:
+        """Add client-facing links to the internal export job state."""
+
+        response = dict(job)
+        job_id = str(job["id"])
+        base_url = self.settings.public_base_url or self._request_base_url()
+        response["status_url"] = (
+            f"{base_url.rstrip('/')}/api/clips/jobs/{quote(job_id, safe='')}"
+        )
+        filename = job.get("filename")
+        if job.get("status") == "complete" and isinstance(filename, str):
+            response["clip_url"] = file_url(
+                base_url,
+                filename,
+                self.settings.token,
+                "clips",
+            )
+        return response
 
     def _send_json(
         self,
         value: object,
         status: HTTPStatus = HTTPStatus.OK,
         send_body: bool = True,
+        headers: dict[str, str] | None = None,
     ) -> None:
         body = json.dumps(value, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for name, header_value in (headers or {}).items():
+            self.send_header(name, header_value)
         self.end_headers()
         if send_body:
             self.wfile.write(body)

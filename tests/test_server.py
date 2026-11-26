@@ -132,12 +132,46 @@ class ServerTests(unittest.TestCase):
             def get(self, _source: Path) -> Path:
                 return thumbnail
 
+        class StaticJobs:
+            submitted: tuple[Path, float, float] | None = None
+            submitted_audio: tuple[int | None, bool] | None = None
+
+            def submit_clip(
+                self, path: Path, end: float, duration: float,
+                audio_stream: int | None = 0, optional_audio: bool = True,
+                subtitle: object = None,
+            ) -> dict[str, object]:
+                self.submitted = (path, end, duration)
+                self.submitted_audio = (audio_stream, optional_audio)
+                return {
+                    "id": "test-job",
+                    "kind": "clip",
+                    "status": "queued",
+                    "filename": "Generated Clip.mp4",
+                }
+
+            def get(self, job_id: str) -> dict[str, object] | None:
+                if job_id != "test-job":
+                    return None
+                return {
+                    "id": job_id,
+                    "kind": "clip",
+                    "status": "complete",
+                    "filename": "Generated Clip.mp4",
+                    "server_path": str(self_exports / "clips" / "Generated Clip.mp4"),
+                    "size": 1234,
+                }
+
+        self_exports = self.exports
+        self.jobs = StaticJobs()
+
         settings = Settings(
             root=self.root,
             token="test-token",
             public_base_url=None,
             extensions=frozenset({".mkv"}),
             export_root=self.exports,
+            jobs=self.jobs,
             thumbnailer=StaticThumbnailer(),
         )
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(settings))
@@ -231,6 +265,83 @@ class ServerTests(unittest.TestCase):
         with urlopen(clip_request) as response:
             self.assertEqual(response.status, 206)
             self.assertEqual(response.read(), b"cdef")
+
+    def test_reusable_clip_api_returns_status_and_result_urls(self) -> None:
+        request = Request(
+            f"{self.base_url}/api/clips",
+            data=json.dumps(
+                {"path": "Movie.mkv", "end": 125.5, "duration": 15}
+            ).encode(),
+            method="POST",
+            headers={
+                "Authorization": "Bearer test-token",
+                "Content-Type": "application/json",
+            },
+        )
+        with urlopen(request) as response:
+            body = json.load(response)
+            self.assertEqual(response.status, 202)
+            self.assertEqual(response.headers["Location"], body["status_url"])
+
+        self.assertEqual(body["status"], "queued")
+        self.assertEqual(body["status_url"], f"{self.base_url}/api/clips/jobs/test-job")
+        self.assertEqual(self.jobs.submitted, (self.root / "Movie.mkv", 125.5, 15.0))
+
+        status_request = Request(
+            body["status_url"],
+            headers={"Authorization": "Bearer test-token"},
+        )
+        with urlopen(status_request) as response:
+            completed = json.load(response)
+        self.assertEqual(completed["status"], "complete")
+        self.assertTrue(
+            completed["clip_url"].endswith(
+                "/clips/Generated%20Clip.mp4?token=test-token"
+            )
+        )
+
+    def test_legacy_clip_creation_route_remains_available(self) -> None:
+        request = Request(
+            f"{self.base_url}/api/export/clip",
+            data=b'{"path":"Movie.mkv","end":20,"duration":10}',
+            method="POST",
+            headers={
+                "Authorization": "Bearer test-token",
+                "Content-Type": "application/json",
+            },
+        )
+        with urlopen(request) as response:
+            self.assertEqual(response.status, 202)
+        self.assertEqual(self.jobs.submitted_audio, (0, True))
+
+    def test_clip_api_passes_selected_audio_stream(self) -> None:
+        request = Request(
+            f"{self.base_url}/api/clips",
+            data=b'{"path":"Movie.mkv","end":20,"audio_stream":1}',
+            method="POST",
+            headers={
+                "Authorization": "Bearer test-token",
+                "Content-Type": "application/json",
+            },
+        )
+        with urlopen(request) as response:
+            self.assertEqual(response.status, 202)
+        self.assertEqual(self.jobs.submitted_audio, (1, False))
+
+    def test_clip_api_rejects_non_finite_timestamps(self) -> None:
+        request = Request(
+            f"{self.base_url}/api/clips",
+            data=b'{"path":"Movie.mkv","end":NaN,"duration":15}',
+            method="POST",
+            headers={
+                "Authorization": "Bearer test-token",
+                "Content-Type": "application/json",
+            },
+        )
+        with self.assertRaises(HTTPError) as raised:
+            urlopen(request)
+        self.assertEqual(raised.exception.code, 400)
+        raised.exception.close()
 
     def test_saves_authenticated_png_screenshot(self) -> None:
         png = b"\x89PNG\r\n\x1a\n" + b"test-image-data"

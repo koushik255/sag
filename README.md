@@ -179,9 +179,46 @@ It prompts for the server URL and securely prompts for the StopAndGo application
 - `GET` or `HEAD /media/<relative-path>` — video stream with one HTTP byte range per request
 - `GET` or `HEAD /clips/<relative-path>` — completed clip stream with byte-range support
 - `GET /screenshots/<relative-path>` — completed screenshot image
-- `POST /api/export/clip` — queue a server-side ffmpeg clip
+- `POST /api/clips` — queue a reusable server-side ffmpeg clip
 - `POST /api/export/screenshot` — upload an mpv-rendered PNG
-- `GET /api/export/jobs/<id>` — check clip progress
+- `GET /api/clips/jobs/<id>` — check clip progress and get its playable URL
+
+The older `POST /api/export/clip` and `GET /api/export/jobs/<id>` routes remain
+available as compatibility aliases.
+
+### Clipping API
+
+The mpv script and other applications use the same API. The source `path` is
+relative to `STOPANDGO_ROOT`, `end` is the current playback time in seconds, and
+`duration` is the number of seconds immediately before that time (1–60):
+
+```sh
+curl -X POST http://127.0.0.1:8765/api/clips \
+  -H 'Authorization: Bearer your-token' \
+  -H 'Content-Type: application/json' \
+  --data '{"path":"Movies/Alien.mkv","end":725.5,"duration":15}'
+```
+
+The `202 Accepted` response contains a `status_url`. Poll that URL with the same
+authorization header until `status` is `complete` or `failed`. A completed job
+contains `clip_url`, which can be given directly to a video player:
+
+```json
+{
+  "id": "73abc123",
+  "status": "complete",
+  "filename": "Alien - 2026-08-22 12.30.00-ab12.mp4",
+  "status_url": "http://127.0.0.1:8765/api/clips/jobs/73abc123",
+  "clip_url": "http://127.0.0.1:8765/clips/Alien%20-....mp4?token=..."
+}
+```
+
+Applications should keep the `path` returned by `GET /api/files` alongside the
+playback URL and send that unchanged when creating a clip. No video data is
+uploaded: StopAndGo reads and transcodes the original file locally on the
+server. Existing clipping behavior—including filenames, HDR tone mapping,
+H.264/AAC output, job concurrency, and clip catalog discovery—is shared by all
+API clients.
 
 When configured, authentication accepts `Authorization: Bearer <token>`. Media URLs include the token as a query parameter because mpv/FFmpeg must issue its own range requests.
 

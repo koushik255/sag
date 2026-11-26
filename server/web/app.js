@@ -34,7 +34,7 @@ function duration(seconds) {
 }
 
 function meta(item) {
-  return [item.created, duration(item.duration), item.video_codec]
+  return [item.created, duration(item.duration), item.video_codec, item.subtitles ? 'with subtitles' : '']
     .filter(Boolean)
     .join(' · ');
 }
