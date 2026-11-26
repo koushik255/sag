@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+
+iina_app="$HOME/Applications/IINA StopAndGo.app"
+if [ ! -d "$iina_app" ]; then
+    /usr/bin/osascript -e 'display alert "StopAndGo IINA is not installed" message "Install your StopAndGo-enabled IINA fork first."'
+    exit 1
+fi
+exec /usr/bin/open -a "$iina_app" 'iina://stopandgo'

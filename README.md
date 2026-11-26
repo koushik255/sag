@@ -110,7 +110,38 @@ python3 server/stopandgo_server.py
 
 The token is access control, not encryption. Do not expose this server to the public internet, and do not use an unencrypted route over an untrusted network.
 
-## 2. Install the mpv script on the Mac
+## 2. Mac client: IINA migration
+
+The native client is being added to [your IINA fork](https://github.com/koushik255/iina)
+on `codex/stopandgo-integration`. It includes the movie/clip library, keyboard
+navigation, server clips, subtitle-inclusive screenshot uploads, and the disabled
+right-arrow shortcut. The existing Python server and web gallery are shared by
+both clients.
+
+After building that branch with full Xcode or its **Build StopAndGo IINA** workflow,
+install the resulting app:
+
+```sh
+./macos/install-iina-client.sh /absolute/path/to/IINA.app
+```
+
+This creates `~/Applications/IINA Library.app` and installs the fork as
+`~/Applications/IINA StopAndGo.app`. Existing server settings are copied once to
+`~/.config/stopandgo/stopandgo.conf` and `clip-last.conf` (or under
+`$XDG_CONFIG_HOME`). Later installs preserve those settings. Restart IINA after
+editing them. The installer checks that the app contains the fork integration;
+an ordinary upstream IINA build is not sufficient.
+
+The fork opens the library on launch. Ctrl+B opens it during playback; Tab/C
+switches libraries, Return plays, R reloads, and Escape closes. The 5 and S keys
+retain their export behavior. Right-arrow seeking is disabled; timeline clicks
+continue to work.
+
+The old mpv client remains installed until the built IINA fork passes playback,
+keyboard, clip-export, and screenshot-upload checks on the Mac. A local Swift
+type check alone is not an end-to-end verification.
+
+### Existing mpv client (retained during migration)
 
 Run:
 
@@ -127,7 +158,7 @@ token=
 key=Ctrl+b
 ```
 
-If the server was started with a token, put the same value in `token`. Start mpv, press `Ctrl+b`, select with the arrow keys, and press Enter. Press `Tab` or `c` to switch between the movie library and completed server clips, `r` to rescan, or Esc to close the picker. `clips_api_url` can normally stay blank because it is inferred from `api_url`.
+If the server was started with a token, put the same value in `token`. Start mpv, press `Ctrl+b`, select with the arrow keys, and press Enter. Press `Tab` or `c` to switch between the movie library and completed server clips, `r` to rescan, or Esc to close the picker. TV shows appear as one folder row (`Show Name/  24 episodes`); press Enter to open it, and Backspace or Left to go back. The server detects episodes from names such as `S01E02`, `1x02`, or `Show - E012` and returns `show`, `season`, `episode`, and `episode_title` for them in `/api/files`; a show is only folded when it has at least two episodes. Reopening the picker returns to the show and episode you last played. `clips_api_url` can normally stay blank because it is inferred from `api_url`.
 
 During playback, press `5` to queue an exact 15-second MP4 clip on the server, or `s` to capture the current mpv frame with subtitles and upload it as a PNG. The server stores them in the `clips` and `screenshots` folders below `STOPANDGO_EXPORT_ROOT`. Configure the keys, server URL, token, or duration in `~/.config/mpv/script-opts/clip-last.conf`.
 
@@ -138,6 +169,14 @@ To open directly into the library without first choosing a video, double-click `
 The macOS installer also creates `~/Applications/MPV Library.app`. It appears separately from the original mpv in Spotlight and Raycast and launches directly into the remote library.
 
 The script uses the system `curl`. mpv's macOS app bundle includes `/usr/bin` in its command path, so the built-in macOS copy is visible.
+
+### Client updates
+
+The installer also adds `stopandgo-update.lua` and writes `script-opts/stopandgo-update.conf` with the path of the clone you installed from (that file is rewritten on every install; `stopandgo.conf` and `clip-last.conf` are not touched). A few seconds after mpv starts, the script runs `git fetch` on that clone in the background. If upstream has new commits that change `client/` or the installers, a prompt appears: press `y` to run `git pull --ff-only` and the installer, or `n`/Esc to skip. The prompt disappears on its own after 30 seconds. When offline, nothing is shown.
+
+The pull is fast-forward only, so local edits are never overwritten: if they would conflict, the update is refused and the error is shown. After updating, quit and reopen mpv to load the new scripts. Updates follow the clone's current branch, which should normally be `main`.
+
+To check by hand, bind a key in `input.conf` (`Ctrl+u script-binding stopandgo_update/check-update`) or send `script-message stopandgo-check-update`. To turn off the startup check, add `script-opts-append=stopandgo-update-check_on_start=no` to `mpv.conf`. Fetching a `git@github.com:` remote needs an SSH key that works without an interactive password prompt (macOS Keychain or ssh-agent is fine).
 
 ## 3. Finder “Open in mpv”
 
@@ -165,7 +204,7 @@ The server does not change. On Windows 10 or 11, install Tailscale and sign in t
 .\windows\install.ps1
 ```
 
-It prompts for the server URL and securely prompts for the StopAndGo application token. You can also pass `-ServerUrl "http://your-server:8765"` and `-MpvPath "C:\path\to\mpv.exe"`. The installer uses `%APPDATA%\mpv` unless a `portable_config` directory exists beside `mpv.exe`, registers the original mpv in Explorer's **Open with** menu, and creates a separate searchable **MPV Library** Start-menu shortcut. The keys and server-side export behavior are the same as on macOS.
+It prompts for the server URL and securely prompts for the StopAndGo application token. You can also pass `-ServerUrl "http://your-server:8765"` and `-MpvPath "C:\path\to\mpv.exe"`. The installer uses `%APPDATA%\mpv` unless a `portable_config` directory exists beside `mpv.exe`, registers the original mpv in Explorer's **Open with** menu, and creates a separate searchable **MPV Library** Start-menu shortcut. The keys, server-side export behavior, and [client updates](#client-updates) are the same as on macOS. Updates run `install.ps1 -UpdateOnly`, which copies the scripts without prompting and leaves both `.conf` files alone. Git must be on `PATH`.
 
 ## API
 
