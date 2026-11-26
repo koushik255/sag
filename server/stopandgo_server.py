@@ -663,6 +663,66 @@ def movie_title(path: Path) -> tuple[str, str | None]:
     return cleaned, year
 
 
+EPISODE_PATTERNS = (
+    # S01E02, S1E2, S01 E02, and multi-episode S01E01-E02 (first one counts).
+    re.compile(r"\bS(?P<season>\d{1,2}) ?E(?P<episode>\d{1,3})(?: ?-? ?E\d{1,3})*\b", re.IGNORECASE),
+    # 1x02. Four-digit runs such as 1920x1080 cannot match the word boundary.
+    re.compile(r"\b(?P<season>\d{1,2})x(?P<episode>\d{2,3})\b"),
+    # Absolute numbering: "Show - E001", "Ep 5", "Episode 12".
+    re.compile(r"(?:^| )(?:E|Ep|Episode) ?(?P<episode>\d{1,3})\b", re.IGNORECASE),
+)
+SEASON_FOLDER = re.compile(r"^(?:Season|Series|S) ?\d{1,2}\b", re.IGNORECASE)
+QUALITY_TAGS = re.compile(
+    r"\b(?:2160p|1080p|720p|480p|UHD|BluRay|WEBRip|WEB-DL|WEB|HDTV|HDR|DV|HEVC|x26[45]|10-?bit)\b",
+    re.IGNORECASE,
+)
+
+
+def _clean_episode_text(text: str) -> str:
+    text = re.sub(r"\[[^]]*]", " ", text)
+    text = QUALITY_TAGS.split(text, maxsplit=1)[0]
+    text = re.sub(r"\(?\b(?:19|20)\d{2}\b\)?\s*$", " ", text.strip())
+    text = re.sub(r"\s+", " ", text).strip(" -()")
+    if text.islower():
+        text = text.title()
+    return text
+
+
+def episode_info(relative: PurePosixPath) -> dict[str, object] | None:
+    """Detect a TV episode from its library-relative path.
+
+    Returns the show name, season (None for absolute numbering), episode
+    number, and episode title when the filename carries an episode marker.
+    Clients use this to fold a show's episodes into one entry.
+    """
+    stem = re.sub(r"[._]+", " ", relative.stem)
+    for pattern in EPISODE_PATTERNS:
+        match = pattern.search(re.sub(r"\[[^]]*]", lambda m: " " * len(m.group()), stem))
+        if match:
+            break
+    else:
+        return None
+
+    show = _clean_episode_text(stem[: match.start()])
+    if not show:
+        # "S01E01 - Pilot.mkv": take the name from the folder, skipping a
+        # "Season 1" folder when there is one.
+        folders = [part for part in relative.parent.parts if part not in {"", "."}]
+        while folders and SEASON_FOLDER.match(folders[-1]):
+            folders.pop()
+        if not folders:
+            return None
+        show, _ = movie_title(PurePosixPath(folders[-1] + ".dir"))
+    groups = match.groupdict()
+    season = groups.get("season")
+    return {
+        "show": show,
+        "season": int(season) if season is not None else None,
+        "episode": int(groups["episode"]),
+        "episode_title": _clean_episode_text(stem[match.end():]) or None,
+    }
+
+
 def catalog(settings: Settings, base_url: str) -> tuple[list[dict[str, object]], int]:
     return catalog_directory(settings, settings.root, base_url, "media")
 
@@ -776,12 +836,14 @@ def catalog_directory(
             year = None
         else:
             title, year = movie_title(path)
+        episode = None if clips else episode_info(PurePosixPath(relative))
         items.append(
             {
                 "name": path.name,
                 "title": title,
                 "year": year,
                 "path": relative,
+                **(episode or {}),
                 "size": stat.st_size,
                 "modified": datetime.fromtimestamp(
                     stat.st_mtime, tz=timezone.utc

@@ -5,7 +5,7 @@ import os
 import sys
 import threading
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from urllib.error import HTTPError
 from urllib.parse import quote
@@ -17,6 +17,7 @@ from stopandgo_server import (  # noqa: E402
     MediaHandler,
     Settings,
     ThreadingHTTPServer,
+    episode_info,
     load_env_file,
     make_handler,
     movie_title,
@@ -111,6 +112,44 @@ class TitleTests(unittest.TestCase):
         self.assertEqual(year, "2005")
 
 
+class EpisodeTests(unittest.TestCase):
+    def info(self, path: str) -> dict[str, object] | None:
+        return episode_info(PurePosixPath(path))
+
+    def test_season_episode_with_title(self) -> None:
+        self.assertEqual(
+            self.info("The.Wire.S03E07.Back.Burners.1080p.BluRay.x264.mkv"),
+            {"show": "The Wire", "season": 3, "episode": 7, "episode_title": "Back Burners"},
+        )
+
+    def test_absolute_numbering_with_release_group(self) -> None:
+        self.assertEqual(
+            self.info("LOGH/[Reaktor] Legend of the Galactic Heroes - E101 [720p][x265][10-bit].mkv"),
+            {"show": "Legend of the Galactic Heroes", "season": None, "episode": 101, "episode_title": None},
+        )
+
+    def test_show_name_from_folder_when_filename_has_none(self) -> None:
+        info = self.info("FLCL (2000) [1080p x265 BluRay] [Prof]/[Prof] S01E02 - Firestarter.mkv")
+        self.assertEqual(info["show"], "FLCL")
+        self.assertEqual(info["episode_title"], "Firestarter")
+        info = self.info("Breaking Bad/Season 2/S02E03.mkv")
+        self.assertEqual((info["show"], info["season"], info["episode"]), ("Breaking Bad", 2, 3))
+
+    def test_season_by_x_notation(self) -> None:
+        info = self.info("Frasier 3x05 Leapin Lizards.avi")
+        self.assertEqual((info["show"], info["season"], info["episode"]), ("Frasier", 3, 5))
+
+    def test_movies_are_not_episodes(self) -> None:
+        for path in (
+            "Nightcrawler.2014.1080p.BluRay.AV1.Opus-dAV1nci.mkv",
+            "Se7en.1995.1920x1080.mkv",
+            "Lawrence.of.Arabia.1962.UHD.BluRay.1080p.DD+Atmos.5.1.DoVi.HDR10.x265-SM737.mkv",
+            "Movie (1968)/Featurettes/Easter Egg - Music Video Trailer.mkv",
+            "S01E01.mkv",
+        ):
+            self.assertIsNone(self.info(path), path)
+
+
 class ServerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tempdir = TemporaryDirectory()
@@ -193,6 +232,7 @@ class ServerTests(unittest.TestCase):
         with urlopen(request) as response:
             body = json.load(response)
         self.assertEqual([item["path"] for item in body["files"]], ["Movie.mkv"])
+        self.assertNotIn("show", body["files"][0])
         self.assertTrue(body["files"][0]["url"].endswith("Movie.mkv?token=test-token"))
         self.assertTrue(
             body["files"][0]["thumbnail_url"].endswith(
@@ -212,6 +252,20 @@ class ServerTests(unittest.TestCase):
         with urlopen(thumbnail_request) as response:
             self.assertEqual(response.headers["Content-Type"], "image/jpeg")
             self.assertEqual(response.read(), b"\xff\xd8test-thumbnail\xff\xd9")
+
+    def test_catalog_tags_episodes_with_show_fields(self) -> None:
+        (self.root / "Some Show").mkdir()
+        (self.root / "Some Show" / "Some.Show.S01E02.Pilot.mkv").write_bytes(b"x")
+        request = Request(
+            f"{self.base_url}/api/files", headers={"Authorization": "Bearer test-token"}
+        )
+        with urlopen(request) as response:
+            files = {item["path"]: item for item in json.load(response)["files"]}
+        episode = files["Some Show/Some.Show.S01E02.Pilot.mkv"]
+        self.assertEqual(
+            (episode["show"], episode["season"], episode["episode"], episode["episode_title"]),
+            ("Some Show", 1, 2, "Pilot"),
+        )
 
     def test_requires_token(self) -> None:
         with self.assertRaises(HTTPError) as raised:
