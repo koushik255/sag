@@ -11,6 +11,14 @@ launcher_app="$HOME/Applications/MPV Library.app"
 mkdir -p "$scripts_dir" "$options_dir"
 install -m 0644 "$project_dir/client/stopandgo.lua" "$scripts_dir/stopandgo.lua"
 install -m 0644 "$project_dir/client/clip-last.lua" "$scripts_dir/clip-last.lua"
+install -m 0644 "$project_dir/client/stopandgo-update.lua" "$scripts_dir/stopandgo-update.lua"
+
+# Installer-owned: tells stopandgo-update.lua which clone to pull and reinstall
+# from. Rewritten on every install; the other two .conf files are left alone.
+cat > "$options_dir/stopandgo-update.conf" <<EOF_UPDATE
+# Written by macos/install-client.sh. Rewritten on every install.
+repo_dir=$project_dir
+EOF_UPDATE
 chmod +x "$project_dir/macos/open-library.command"
 
 if [ ! -e "$options_dir/stopandgo.conf" ]; then
@@ -42,5 +50,6 @@ if [ -x /usr/bin/mdimport ]; then
 fi
 
 echo "Installed StopAndGo. Ctrl+b opens movies; 5 clips; s saves a server screenshot."
+echo "mpv checks this clone for client updates at startup and asks before installing them."
 echo "You can also double-click $project_dir/macos/open-library.command."
 echo "MPV Library.app is installed for Spotlight and Raycast."

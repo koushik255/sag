@@ -2,11 +2,44 @@
 param(
     [string]$ServerUrl,
     [string]$Token,
-    [string]$MpvPath
+    [string]$MpvPath,
+    # Used by stopandgo-update.lua: copy the scripts only. No prompts, and the
+    # existing stopandgo.conf / clip-last.conf are left untouched.
+    [switch]$UpdateOnly,
+    [string]$ConfigDir
 )
 
 $ErrorActionPreference = "Stop"
 $projectRoot = Split-Path -Parent $PSScriptRoot
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+function Install-StopAndGoScripts([string]$TargetConfigDir) {
+    $scriptsDir = Join-Path $TargetConfigDir "scripts"
+    $optionsDir = Join-Path $TargetConfigDir "script-opts"
+    New-Item -ItemType Directory -Force -Path $scriptsDir, $optionsDir | Out-Null
+    foreach ($name in "stopandgo.lua", "clip-last.lua", "stopandgo-update.lua") {
+        Copy-Item (Join-Path $projectRoot "client\$name") (Join-Path $scriptsDir $name) -Force
+    }
+    # Installer-owned: tells stopandgo-update.lua which clone to update from.
+    $updateConfig = @"
+# Written by windows\install.ps1. Rewritten on every install.
+repo_dir=$projectRoot
+"@
+    [IO.File]::WriteAllText(
+        (Join-Path $optionsDir "stopandgo-update.conf"),
+        $updateConfig,
+        $utf8NoBom
+    )
+}
+
+if ($UpdateOnly) {
+    if (-not $ConfigDir) {
+        $ConfigDir = Join-Path $env:APPDATA "mpv"
+    }
+    Install-StopAndGoScripts $ConfigDir
+    Write-Host "StopAndGo scripts updated in $ConfigDir. Restart mpv to load them."
+    exit 0
+}
 
 if (-not $ServerUrl) {
     $ServerUrl = Read-Host "StopAndGo server URL (for example http://100.x.y.z:8765)"
@@ -55,13 +88,8 @@ $configDir = if (Test-Path $portableConfig) {
 } else {
     Join-Path $env:APPDATA "mpv"
 }
-$scriptsDir = Join-Path $configDir "scripts"
 $optionsDir = Join-Path $configDir "script-opts"
-New-Item -ItemType Directory -Force -Path $scriptsDir, $optionsDir | Out-Null
-$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-
-Copy-Item (Join-Path $projectRoot "client\stopandgo.lua") (Join-Path $scriptsDir "stopandgo.lua") -Force
-Copy-Item (Join-Path $projectRoot "client\clip-last.lua") (Join-Path $scriptsDir "clip-last.lua") -Force
+Install-StopAndGoScripts $configDir
 
 $baseUrl = $ServerUrl.TrimEnd("/")
 $libraryConfig = @"
