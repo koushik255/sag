@@ -437,16 +437,6 @@ def subtitle_video_args(
             raise RuntimeError("selected subtitle track was not found in the file")
         track = tracks[position]
         if track.get("codec") in BITMAP_SUBTITLE_CODECS:
-            width = int((metadata or {}).get("width") or 0)
-            height = int((metadata or {}).get("height") or 0)
-            scale = ""
-            if (
-                width
-                and height
-                and track.get("width")
-                and (track.get("width"), track.get("height")) != (width, height)
-            ):
-                scale = f"scale={width}:{height}"
             # With a subtitle delay, read the subtitles from a second copy of
             # the input seeked to (start - delay) so they shift like in mpv.
             extra_input: list[str] = []
@@ -459,9 +449,12 @@ def subtitle_video_args(
                     extra_input += ["-itsoffset", f"{lead:.3f}"]
                 extra_input += ["-i", str(source)]
                 subtitle_source = f"1:s:{position}"
+            # Image subtitles are drawn on their own canvas (often 1920x1080
+            # even when the video is cropped to e.g. 1920x800). Fit the canvas
+            # to the picture as mpv does, or the text lands outside the frame.
             graph = (
-                f"[0:v:0]{video_filter}[base];"
-                f"[{subtitle_source}]{scale or 'null'}[subs];"
+                f"[0:v:0]{video_filter},split[base][ref];"
+                f"[{subtitle_source}][ref]scale=rw:rh[subs];"
                 "[base][subs]overlay=eof_action=pass:format=auto,"
                 "format=yuv420p[video]"
             )
